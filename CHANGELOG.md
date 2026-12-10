@@ -10,6 +10,7 @@
 ### 🐞 Fixes
 
 - Preserve by-value CloudEvent binding in Set commands without treating an event's own `Data` as replacement data.
+- Percent-encode `ce-` HTTP header values in `ConvertTo-HttpMessage` and decode them in `ConvertFrom-HttpMessage` as the HTTP protocol binding requires. Values with `%`, `"`, non-ASCII characters, control characters or leading and trailing spaces now look different on the wire. Received values have `%XX` decoded and double quotes removed and throw when they are not valid UTF-8 after decoding. Values that were encoded by hand get encoded twice.
 
 ### 📚 Documentation
 

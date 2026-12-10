@@ -120,6 +120,44 @@ Describe "ConvertTo-HttpMessage Function Tests" {
          $actualDecodedBody =[Text.Encoding]::UTF8.GetString($actual.Body)
          $actualDecodedBody | Should -Be $expectedData
       }
+
+      It 'Percent-encodes header values' {
+         # Arrange
+         $euro = [char]0x20AC
+         $grinningFace = [char]::ConvertFromUtf32(0x1F600)
+
+         $cloudEvent = New-CloudEvent `
+                        -Type 'test' `
+                        -Source 'urn:test' `
+                        -Id 'encoded-id'
+         $cloudEvent.Subject = " 100% `"sure`" $euro "
+         $cloudEvent.GetAttributes()['comexampleext'] = "Euro $euro $grinningFace"
+
+         $cloudEvent = Set-CloudEventData `
+                        -CloudEvent $cloudEvent `
+                        -Data 'payload' `
+                        -DataContentType 'text/plain'
+
+         # Act
+         $actual = $cloudEvent | ConvertTo-HttpMessage -ContentMode Binary
+
+         # Assert
+         $actual.Headers['ce-subject'] | Should -BeExactly '%20100%25 %22sure%22 %E2%82%AC%20'
+         $actual.Headers['ce-comexampleext'] | Should -BeExactly 'Euro %E2%82%AC %F0%9F%98%80'
+         $actual.Headers['ce-source'] | Should -BeExactly 'urn:test'
+      }
+
+      It 'Throws on a header value that is not valid UTF-16' {
+         # Arrange
+         $cloudEvent = New-CloudEvent `
+                        -Type 'test' `
+                        -Source 'urn:test' `
+                        -Id 'lone-surrogate-id'
+         $cloudEvent.Subject = [string][char]0xD83D
+
+         # Act & Assert
+         { $cloudEvent | ConvertTo-HttpMessage -ContentMode Binary } | Should -Throw
+      }
    }
 
    Context "Converts CloudEvent in Structured Content Mode" {

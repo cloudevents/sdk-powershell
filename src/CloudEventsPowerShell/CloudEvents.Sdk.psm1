@@ -786,6 +786,92 @@ function Read-CloudEventXmlData {
 #endregion Read Data Functions
 
 #region HTTP Protocol Binding Conversion Functions
+# Header values are percent-encoded as described in
+# https://github.com/cloudevents/spec/blob/main/cloudevents/bindings/http-protocol-binding.md#3132-http-header-values
+function ConvertTo-CEHttpHeaderValue {
+    param(
+        [string]
+        $Value
+    )
+
+    # Encode the UTF-8 bytes outside U+0021-U+007E along with '%' and '"'.
+    # A space is only encoded when it is leading or trailing.
+    $bytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($Value)
+    $first = 0
+    $last = $bytes.Length
+    while ($first -lt $last -and $bytes[$first] -eq 0x20) { $first++ }
+    while ($last -gt $first -and $bytes[$last - 1] -eq 0x20) { $last-- }
+
+    $result = [System.Text.StringBuilder]::new($bytes.Length)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $byte = $bytes[$i]
+        if (($byte -eq 0x20 -and $i -ge $first -and $i -lt $last) -or
+            ($byte -gt 0x20 -and $byte -lt 0x7F -and $byte -ne 0x22 -and $byte -ne 0x25)) {
+            [void]$result.Append([char]$byte)
+        }
+        else {
+            [void]$result.Append('%').Append($byte.ToString('X2'))
+        }
+    }
+    $result.ToString()
+}
+
+function ConvertFrom-CEHttpHeaderValue {
+    param(
+        [string]
+        $Value,
+
+        # Keep double quotes as they are, e.g. for JSON values
+        [switch]
+        $KeepQuotes
+    )
+
+    $Value = $Value.Trim(' ', "`t")
+    if ($Value.IndexOfAny([char[]]'%"') -lt 0) {
+        return $Value
+    }
+
+    # Remove the double quotes and resolve the backslash escapes inside them
+    $unquoted = [System.Text.StringBuilder]::new($Value.Length)
+    $inQuotes = $false
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $char = $Value[$i]
+        if ($char -eq '"' -and -not $KeepQuotes) {
+            $inQuotes = -not $inQuotes
+        }
+        elseif ($char -eq '\' -and $inQuotes -and $i + 1 -lt $Value.Length) {
+            $i++
+            [void]$unquoted.Append($Value[$i])
+        }
+        else {
+            [void]$unquoted.Append($char)
+        }
+    }
+
+    # Decode %XX once. A '%' that isn't followed by two hex digits is kept.
+    $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+    $bytes = $utf8.GetBytes($unquoted.ToString())
+    $decoded = [System.IO.MemoryStream]::new($bytes.Length)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        if ($bytes[$i] -eq 0x25 -and $i + 2 -lt $bytes.Length) {
+            $hex = [System.Text.Encoding]::ASCII.GetString($bytes, $i + 1, 2)
+            if ($hex -match '^[0-9A-Fa-f]{2}$') {
+                $decoded.WriteByte([Convert]::ToByte($hex, 16))
+                $i += 2
+                continue
+            }
+        }
+        $decoded.WriteByte($bytes[$i])
+    }
+
+    try {
+        $utf8.GetString($decoded.ToArray())
+    }
+    catch {
+        throw "HTTP header value '$Value' is not valid UTF-8 after percent-decoding"
+    }
+}
+
 function ConvertTo-HttpMessage {
     <#
    .SYNOPSIS
@@ -865,20 +951,20 @@ function ConvertTo-HttpMessage {
             if (-not $attribute.Key.Equals([CloudNative.CloudEvents.CloudEventAttributes]::DataAttributeName($cloudEvent.SpecVersion)) -and `
                     -not $attribute.Key.Equals([CloudNative.CloudEvents.CloudEventAttributes]::DataContentTypeAttributeName($cloudEvent.SpecVersion))) {
                 if ($attribute.Value -is [string]) {
-                    $headers.Add(($HttpHeaderPrefix + $attribute.Key), $attribute.Value.ToString())
+                    $headerValue = $attribute.Value.ToString()
                 }
                 elseif ($attribute.Value -is [DateTime]) {
-                    $headers.Add(($HttpHeaderPrefix + $attribute.Key), $attribute.Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'))
+                    $headerValue = $attribute.Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
                 }
                 elseif ($attribute.Value -is [Uri] -or $attribute.Value -is [int]) {
-                    $headers.Add(($HttpHeaderPrefix + $attribute.Key), $attribute.Value.ToString())
+                    $headerValue = $attribute.Value.ToString()
                 }
                 else {
-                    $headers.Add(($HttpHeaderPrefix + $attribute.Key),
-                        [System.Text.Encoding]::UTF8.GetString($cloudEventFormatter.EncodeAttribute($cloudEvent.SpecVersion, $attribute.Key,
-                                $attribute.Value,
-                                $cloudEvent.Extensions.Values)));
+                    $headerValue = [System.Text.Encoding]::UTF8.GetString($cloudEventFormatter.EncodeAttribute($cloudEvent.SpecVersion, $attribute.Key,
+                            $attribute.Value,
+                            $cloudEvent.Extensions.Values))
                 }
+                $headers.Add(($HttpHeaderPrefix + $attribute.Key), (ConvertTo-CEHttpHeaderValue $headerValue))
             }
         }
 
@@ -1050,7 +1136,7 @@ function ConvertFrom-HttpMessage {
                 $version = $null
                 if ($Headers.ContainsKey($SpecVersionHttpHeader) -and `
                     $null -ne $Headers[$SpecVersionHttpHeader] -and `
-                   ($Headers[$SpecVersionHttpHeader] | Select-Object -First 1).StartsWith('1.0')) {
+                   (ConvertFrom-CEHttpHeaderValue ($Headers[$SpecVersionHttpHeader] | Select-Object -First 1)).StartsWith('1.0')) {
                     # We do support the 1.0 cloud event version
                     $version = [CloudNative.CloudEvents.CloudEventsSpecVersion]::V1_0
                 }
@@ -1089,10 +1175,10 @@ function ConvertFrom-HttpMessage {
                                 $jsonFormatter = New-Object 'CloudNative.CloudEvents.JsonEventFormatter'
 
                                 $attributes[$name] = $jsonFormatter.DecodeAttribute($version, $name,
-                                    [System.Text.Encoding]::UTF8.GetBytes($headerValue), $null);
+                                    [System.Text.Encoding]::UTF8.GetBytes((ConvertFrom-CEHttpHeaderValue $headerValue -KeepQuotes)), $null);
                             }
                             else {
-                                $attributes[$name] = $headerValue
+                                $attributes[$name] = ConvertFrom-CEHttpHeaderValue $headerValue
                             }
                         }
                     }

@@ -276,6 +276,121 @@ Describe "ConvertFrom-HttpMessage Function Tests" {
         # Assert
         $actual | Should -Be $null
      }
+
+      It 'Decodes percent-encoded header values' {
+         # Arrange
+         $euro = [char]0x20AC
+         $grinningFace = [char]::ConvertFromUtf32(0x1F600)
+
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = '1.0'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'decoded-id'
+            'ce-subject' = '%20100%25 %22sure%22 %e2%82%ac%20'
+            'ce-comexampleext' = 'Euro %E2%82%AC %F0%9F%98%80'
+            'ce-comexamplequoted' = ' "a \"b\" %41" c '
+            'ce-comexampleplain' = "`t100% %zz`t"
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body ([Text.Encoding]::UTF8.GetBytes('payload'))
+
+         # Assert
+         $actual | Should -Not -Be $null
+         $actual.Id | Should -Be 'decoded-id'
+         $actual.Subject | Should -BeExactly " 100% `"sure`" $euro "
+
+         $attributes = $actual.GetAttributes()
+         $attributes['comexampleext'] | Should -BeExactly "Euro $euro $grinningFace"
+         $attributes['comexamplequoted'] | Should -BeExactly 'a "b" A c'
+         $attributes['comexampleplain'] | Should -BeExactly '100% %zz'
+      }
+
+      It 'Decodes JSON array header values with and without percent-encoding' {
+         # Arrange
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = '1.0'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'array-id'
+            'ce-comexamplelist' = '[%22a%22,%22b%22]'
+            'ce-comexamplerawlist' = '["a","b"]'
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body ([Text.Encoding]::UTF8.GetBytes('payload'))
+
+         # Assert
+         $actual | Should -Not -Be $null
+         $attributes = $actual.GetAttributes()
+         ($attributes['comexamplelist'] | ForEach-Object { $_.ToString() }) -join ',' | Should -BeExactly 'a,b'
+         ($attributes['comexamplerawlist'] | ForEach-Object { $_.ToString() }) -join ',' | Should -BeExactly 'a,b'
+      }
+
+      It 'Decodes the spec version header' {
+         # Arrange
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = '"1.0"'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'quoted-specversion-id'
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body ([Text.Encoding]::UTF8.GetBytes('payload'))
+
+         # Assert
+         $actual | Should -Not -Be $null
+         $actual.Id | Should -Be 'quoted-specversion-id'
+      }
+
+      It 'Throws on percent-encoded bytes that are not valid UTF-8' {
+         # Arrange
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = '1.0'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'invalid-utf8-id'
+            'ce-subject' = '%C0%A0'
+         }
+
+         # Act & Assert
+         { ConvertFrom-HttpMessage `
+               -Headers $headers `
+               -Body ([Text.Encoding]::UTF8.GetBytes('payload')) } |
+         Should -Throw '*not valid UTF-8*'
+      }
+
+      It 'Round-trips header values that need percent-encoding' {
+         # Arrange
+         $expectedSubject = " 100% `"sure`" %41 $([char]0x20AC) $([char]::ConvertFromUtf32(0x1F600)) "
+
+         $cloudEvent = New-CloudEvent `
+                        -Type 'test' `
+                        -Source 'urn:test' `
+                        -Id 'round-trip-encoded-id'
+         $cloudEvent.Subject = $expectedSubject
+
+         # Act
+         $actual = $cloudEvent |
+            Set-CloudEventData -Data 'payload' -DataContentType 'text/plain' |
+            ConvertTo-HttpMessage -ContentMode Binary |
+            ConvertFrom-HttpMessage
+
+         # Assert
+         $actual.Subject | Should -BeExactly $expectedSubject
+      }
    }
 
    Context "Converts CloudEvent in Structured Content Mode" {

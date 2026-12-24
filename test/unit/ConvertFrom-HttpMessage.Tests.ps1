@@ -355,6 +355,31 @@ Describe "ConvertFrom-HttpMessage Function Tests" {
          ($attributes['comexamplerawlist'] | ForEach-Object { $_.ToString() }) -join ',' | Should -BeExactly 'a,b'
       }
 
+      It 'Keeps bracketed header values that are not JSON arrays as strings' {
+         # Arrange
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = '1.0'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'bracket-id'
+            'ce-subject' = '[draft]'
+            'ce-comexampletag' = '[a b]'
+            'ce-comexamplenull' = $null
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body ([Text.Encoding]::UTF8.GetBytes('payload'))
+
+         # Assert
+         $actual | Should -Not -Be $null
+         $actual.Subject | Should -BeExactly '[draft]'
+         $actual.GetAttributes()['comexampletag'] | Should -BeExactly '[a b]'
+         $actual.GetAttributes().ContainsKey('comexamplenull') | Should -Be $false
+      }
+
       It 'Decodes the spec version header' {
          # Arrange
          $headers = @{

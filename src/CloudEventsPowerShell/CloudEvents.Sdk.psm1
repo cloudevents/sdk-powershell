@@ -1164,22 +1164,28 @@ function ConvertFrom-HttpMessage {
                             # Get the first object
                             $headerValue = $headerValue[0]
                         }
+                        if ($null -eq $headerValue) {
+                            continue
+                        }
                         $name = $httpHeader.Key.Substring(3);
 
                         # Abolished structures in headers in 1.0
-                        if ( $null -ne $headerValue -and `
-                             $headerValue.StartsWith('"') -and `
-                             $headerValue.EndsWith('"') -or `
-                             $headerValue.StartsWith("'") -and $headerValue.EndsWith("'") -or `
-                             $headerValue.StartsWith("{") -and $headerValue.EndsWith("}") -or `
-                             $headerValue.StartsWith("[") -and $headerValue.EndsWith("]")) {
-
+                        # Only a JSON array is decoded. A value that isn't valid JSON, e.g. '[draft]', stays a string.
+                        $decoded = $false
+                        if ($headerValue.StartsWith("[") -and $headerValue.EndsWith("]")) {
                             $jsonFormatter = New-Object 'CloudNative.CloudEvents.JsonEventFormatter'
 
-                            $attributes[$name] = $jsonFormatter.DecodeAttribute($version, $name,
-                                [System.Text.Encoding]::UTF8.GetBytes((ConvertFrom-CEHttpHeaderValue $headerValue -KeepQuotes)), $null);
+                            try {
+                                $attributes[$name] = $jsonFormatter.DecodeAttribute($version, $name,
+                                    [System.Text.Encoding]::UTF8.GetBytes((ConvertFrom-CEHttpHeaderValue $headerValue -KeepQuotes)), $null);
+                                $decoded = $true
+                            }
+                            catch {
+                                Write-Verbose "Header '$($httpHeader.Key)' is not a JSON array, keeping it as a string"
+                            }
                         }
-                        else {
+
+                        if (-not $decoded) {
                             $attributes[$name] = ConvertFrom-CEHttpHeaderValue $headerValue
                         }
                     }

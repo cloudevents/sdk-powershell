@@ -1098,114 +1098,113 @@ function ConvertFrom-HttpMessage {
             $Body = [System.Text.Encoding]::UTF8.GetBytes($Body)
         }
 
-        if ($null -ne $Headers['Content-Type']) {
-            $ContentType = $Headers['Content-Type']
-            if ($ContentType -is [array]) {
-                # Get the first content-type value
-                $ContentType = $ContentType[0]
-            }
+        $ContentType = $Headers['Content-Type']
+        if ($ContentType -is [array]) {
+            # Get the first content-type value
+            $ContentType = $ContentType[0]
+        }
 
-            if ($ContentType.StartsWith([CloudNative.CloudEvents.CloudEvent]::MediaType,
+        # Content-Type is optional in binary mode, e.g. for an event without data
+        # https://github.com/cloudevents/spec/blob/main/cloudevents/bindings/http-protocol-binding.md#311-http-content-type
+        if ($null -ne $ContentType -and
+            $ContentType.StartsWith([CloudNative.CloudEvents.CloudEvent]::MediaType,
+                [StringComparison]::InvariantCultureIgnoreCase)) {
+
+            # Handle Structured Mode
+            $ctParts = $ContentType.Split(';')
+            if ($ctParts[0].Trim().StartsWith(([CloudNative.CloudEvents.CloudEvent]::MediaType) + ([CloudNative.CloudEvents.JsonEventFormatter]::MediaTypeSuffix),
                     [StringComparison]::InvariantCultureIgnoreCase)) {
 
-                # Handle Structured Mode
-                $ctParts = $ContentType.Split(';')
-                if ($ctParts[0].Trim().StartsWith(([CloudNative.CloudEvents.CloudEvent]::MediaType) + ([CloudNative.CloudEvents.JsonEventFormatter]::MediaTypeSuffix),
-                        [StringComparison]::InvariantCultureIgnoreCase)) {
+                # Structured Mode supports non-batching JSON format only
+                # https://github.com/cloudevents/spec/blob/v1.0.1/http-protocol-binding.md#14-event-formats
 
-                    # Structured Mode supports non-batching JSON format only
-                    # https://github.com/cloudevents/spec/blob/v1.0.1/http-protocol-binding.md#14-event-formats
+                # .NET SDK 'CloudNative.CloudEvents.JsonEventFormatter' type is used
+                # to decode the Structured Mode CloudEvents
 
-                    # .NET SDK 'CloudNative.CloudEvents.JsonEventFormatter' type is used
-                    # to decode the Structured Mode CloudEvents
+                $json = [System.Text.Encoding]::UTF8.GetString($Body)
+                $jObject = [Newtonsoft.Json.Linq.JObject]::Parse($json)
+                $formatter = New-Object 'CloudNative.CloudEvents.JsonEventFormatter'
+                $result = $formatter.DecodeJObject($jObject, $null)
 
-                    $json = [System.Text.Encoding]::UTF8.GetString($Body)
-                    $jObject = [Newtonsoft.Json.Linq.JObject]::Parse($json)
-                    $formatter = New-Object 'CloudNative.CloudEvents.JsonEventFormatter'
-                    $result = $formatter.DecodeJObject($jObject, $null)
-
-                    $result.Data = $result.Data
-                }
-                else {
-                    # Throw error for unsupported encoding
-                    throw "Unsupported CloudEvents encoding"
-                }
+                $result.Data = $result.Data
             }
             else {
-                # Handle  Binary Mode
-                $version = $null
-                if ($Headers.ContainsKey($SpecVersionHttpHeader) -and `
-                    $null -ne $Headers[$SpecVersionHttpHeader] -and `
-                   (ConvertFrom-CEHttpHeaderValue ($Headers[$SpecVersionHttpHeader] | Select-Object -First 1)).StartsWith('1.0')) {
-                    # We do support the 1.0 cloud event version
-                    $version = [CloudNative.CloudEvents.CloudEventsSpecVersion]::V1_0
+                # Throw error for unsupported encoding
+                throw "Unsupported CloudEvents encoding"
+            }
+        }
+        else {
+            # Handle  Binary Mode
+            $version = $null
+            if ($Headers.ContainsKey($SpecVersionHttpHeader) -and `
+                $null -ne $Headers[$SpecVersionHttpHeader] -and `
+               (ConvertFrom-CEHttpHeaderValue ($Headers[$SpecVersionHttpHeader] | Select-Object -First 1)).StartsWith('1.0')) {
+                # We do support the 1.0 cloud event version
+                $version = [CloudNative.CloudEvents.CloudEventsSpecVersion]::V1_0
+            }
+
+            if ($null -ne $version) {
+                # SpecVersion is REQUIRED attribute, it it is not specified this is not a CloudEvent
+                # https://github.com/cloudevents/spec/blob/v1.0.1/spec.md#specversion
+                $cloudEvent = New-Object `
+                -TypeName 'CloudNative.CloudEvents.CloudEvent' `
+                -ArgumentList @($version, $null);
+
+                $attributes = $cloudEvent.GetAttributes();
+
+                # Get attributes from HTTP Headers
+                foreach ($httpHeader in $Headers.GetEnumerator()) {
+                    if ($httpHeader.Key.Equals($SpecVersionHttpHeader, [StringComparison]::InvariantCultureIgnoreCase)) {
+                        continue
+                    }
+
+                    if ($httpHeader.Key.StartsWith($HttpHeaderPrefix, [StringComparison]::InvariantCultureIgnoreCase)) {
+                        $headerValue = $httpHeader.Value
+                        if ($headerValue -is [array]) {
+                            # Get the first object
+                            $headerValue = $headerValue[0]
+                        }
+                        $name = $httpHeader.Key.Substring(3);
+
+                        # Abolished structures in headers in 1.0
+                        if ( $null -ne $headerValue -and `
+                             $headerValue.StartsWith('"') -and `
+                             $headerValue.EndsWith('"') -or `
+                             $headerValue.StartsWith("'") -and $headerValue.EndsWith("'") -or `
+                             $headerValue.StartsWith("{") -and $headerValue.EndsWith("}") -or `
+                             $headerValue.StartsWith("[") -and $headerValue.EndsWith("]")) {
+
+                            $jsonFormatter = New-Object 'CloudNative.CloudEvents.JsonEventFormatter'
+
+                            $attributes[$name] = $jsonFormatter.DecodeAttribute($version, $name,
+                                [System.Text.Encoding]::UTF8.GetBytes((ConvertFrom-CEHttpHeaderValue $headerValue -KeepQuotes)), $null);
+                        }
+                        else {
+                            $attributes[$name] = ConvertFrom-CEHttpHeaderValue $headerValue
+                        }
+                    }
                 }
 
-                if ($null -ne $version) {
-                    # SpecVersion is REQUIRED attribute, it it is not specified this is not a CloudEvent
-                    # https://github.com/cloudevents/spec/blob/v1.0.1/spec.md#specversion
-                    $cloudEvent = New-Object `
-                    -TypeName 'CloudNative.CloudEvents.CloudEvent' `
-                    -ArgumentList @($version, $null);
+                # Verify parsed attributes from HTTP Headers
+                if ($null -ne $attributes['datacontenttype']) {
+                    # ce-datatype is prohibitted by the protocol -> throw error
+                    # https://github.com/cloudevents/spec/blob/v1.0.1/http-protocol-binding.md#311-http-content-type
+                    throw "'ce-datacontenttype' HTTP header is prohibited for Binary ContentMode CloudEvent"
+                }
 
-                    $attributes = $cloudEvent.GetAttributes();
+                if ($ContentType -is [string]) {
+                    $cloudEvent.DataContentType = New-Object 'System.Net.Mime.ContentType' -ArgumentList @($ContentType)
+                }
 
-                    # Get attributes from HTTP Headers
-                    foreach ($httpHeader in $Headers.GetEnumerator()) {
-                        if ($httpHeader.Key.Equals($SpecVersionHttpHeader, [StringComparison]::InvariantCultureIgnoreCase)) {
-                            continue
-                        }
+                # Id, Type, and Source are reuiqred to be non-empty strings otherwise consider this is not a CloudEvent
+                # https://github.com/cloudevents/spec/blob/v1.0.1/spec.md#required-attributes
+                if ( -not [string]::IsNullOrEmpty($cloudEvent.Id) -and `
+                     -not [string]::IsNullOrEmpty($cloudEvent.Source) -and `
+                     -not [string]::IsNullOrEmpty($cloudEvent.Type)) {
+                    # Get Data from HTTP Body
+                    $cloudEvent.Data = $Body
 
-                        if ($httpHeader.Key.StartsWith($HttpHeaderPrefix, [StringComparison]::InvariantCultureIgnoreCase)) {
-                            $headerValue = $httpHeader.Value
-                            if ($headerValue -is [array]) {
-                                # Get the first object
-                                $headerValue = $headerValue[0]
-                            }
-                            $name = $httpHeader.Key.Substring(3);
-
-                            # Abolished structures in headers in 1.0
-                            if ( $null -ne $headerValue -and `
-                                 $headerValue.StartsWith('"') -and `
-                                 $headerValue.EndsWith('"') -or `
-                                 $headerValue.StartsWith("'") -and $headerValue.EndsWith("'") -or `
-                                 $headerValue.StartsWith("{") -and $headerValue.EndsWith("}") -or `
-                                 $headerValue.StartsWith("[") -and $headerValue.EndsWith("]")) {
-
-                                $jsonFormatter = New-Object 'CloudNative.CloudEvents.JsonEventFormatter'
-
-                                $attributes[$name] = $jsonFormatter.DecodeAttribute($version, $name,
-                                    [System.Text.Encoding]::UTF8.GetBytes((ConvertFrom-CEHttpHeaderValue $headerValue -KeepQuotes)), $null);
-                            }
-                            else {
-                                $attributes[$name] = ConvertFrom-CEHttpHeaderValue $headerValue
-                            }
-                        }
-                    }
-
-                    # Verify parsed attributes from HTTP Headers
-                    if ($null -ne $attributes['datacontenttype']) {
-                        # ce-datatype is prohibitted by the protocol -> throw error
-                        # https://github.com/cloudevents/spec/blob/v1.0.1/http-protocol-binding.md#311-http-content-type
-                        throw "'ce-datacontenttype' HTTP header is prohibited for Binary ContentMode CloudEvent"
-                    }
-
-                    if ($Headers['Content-Type'] -is [string]) {
-                        $cloudEvent.DataContentType = New-Object 'System.Net.Mime.ContentType' -ArgumentList @($Headers['Content-Type'])
-                    } elseif ($Headers['Content-Type'][0] -is [string]) {
-                        $cloudEvent.DataContentType = New-Object 'System.Net.Mime.ContentType' -ArgumentList @($Headers['Content-Type'][0])
-                    }
-
-                    # Id, Type, and Source are reuiqred to be non-empty strings otherwise consider this is not a CloudEvent
-                    # https://github.com/cloudevents/spec/blob/v1.0.1/spec.md#required-attributes
-                    if ( -not [string]::IsNullOrEmpty($cloudEvent.Id) -and `
-                         -not [string]::IsNullOrEmpty($cloudEvent.Source) -and `
-                         -not [string]::IsNullOrEmpty($cloudEvent.Type)) {
-                        # Get Data from HTTP Body
-                        $cloudEvent.Data = $Body
-
-                        $result = $cloudEvent
-                    }
+                    $result = $cloudEvent
                 }
             }
         }

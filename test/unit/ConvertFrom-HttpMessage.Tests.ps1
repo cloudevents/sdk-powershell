@@ -277,6 +277,27 @@ Describe "ConvertFrom-HttpMessage Function Tests" {
         $actual | Should -Be $null
      }
 
+      It 'Converts a CloudEvent without Content-Type header and data' {
+         # Arrange
+         $headers = @{
+            'ce-specversion' = '1.0'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'no-data-id'
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body $null
+
+         # Assert
+         $actual | Should -Not -Be $null
+         $actual.Id | Should -Be 'no-data-id'
+         $actual.DataContentType | Should -Be $null
+         $actual.Data | Should -Be $null
+      }
+
       It 'Decodes percent-encoded header values' {
          # Arrange
          $euro = [char]0x20AC

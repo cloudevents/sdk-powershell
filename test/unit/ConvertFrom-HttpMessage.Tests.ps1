@@ -277,6 +277,27 @@ Describe "ConvertFrom-HttpMessage Function Tests" {
         $actual | Should -Be $null
      }
 
+      It 'Converts a CloudEvent without Content-Type header and data' {
+         # Arrange
+         $headers = @{
+            'ce-specversion' = '1.0'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'no-data-id'
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body $null
+
+         # Assert
+         $actual | Should -Not -Be $null
+         $actual.Id | Should -Be 'no-data-id'
+         $actual.DataContentType | Should -Be $null
+         $actual.Data | Should -Be $null
+      }
+
       It 'Decodes percent-encoded header values' {
          # Arrange
          $euro = [char]0x20AC
@@ -334,6 +355,31 @@ Describe "ConvertFrom-HttpMessage Function Tests" {
          ($attributes['comexamplerawlist'] | ForEach-Object { $_.ToString() }) -join ',' | Should -BeExactly 'a,b'
       }
 
+      It 'Keeps bracketed header values that are not JSON arrays as strings' {
+         # Arrange
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = '1.0'
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'bracket-id'
+            'ce-subject' = '[draft]'
+            'ce-comexampletag' = '[a b]'
+            'ce-comexamplenull' = $null
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body ([Text.Encoding]::UTF8.GetBytes('payload'))
+
+         # Assert
+         $actual | Should -Not -Be $null
+         $actual.Subject | Should -BeExactly '[draft]'
+         $actual.GetAttributes()['comexampletag'] | Should -BeExactly '[a b]'
+         $actual.GetAttributes().ContainsKey('comexamplenull') | Should -Be $false
+      }
+
       It 'Decodes the spec version header' {
          # Arrange
          $headers = @{
@@ -352,6 +398,28 @@ Describe "ConvertFrom-HttpMessage Function Tests" {
          # Assert
          $actual | Should -Not -Be $null
          $actual.Id | Should -Be 'quoted-specversion-id'
+      }
+
+      It 'Returns null for a spec version header that is not valid UTF-8' -TestCases @(
+         @{ SpecVersion = '%FF' }
+         @{ SpecVersion = '1.0%FF' }
+      ) {
+         # Arrange
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = $SpecVersion
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'invalid-specversion-id'
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body ([Text.Encoding]::UTF8.GetBytes('payload'))
+
+         # Assert
+         $actual | Should -Be $null
       }
 
       It 'Throws on percent-encoded bytes that are not valid UTF-8' {

@@ -1136,9 +1136,18 @@ function ConvertFrom-HttpMessage {
         else {
             # Handle  Binary Mode
             $version = $null
-            if ($Headers.ContainsKey($SpecVersionHttpHeader) -and `
-                $null -ne $Headers[$SpecVersionHttpHeader] -and `
-               (ConvertFrom-CEHttpHeaderValue ($Headers[$SpecVersionHttpHeader] | Select-Object -First 1)).StartsWith('1.0')) {
+            $specVersion = $Headers[$SpecVersionHttpHeader] | Select-Object -First 1
+            if ($null -ne $specVersion) {
+                try {
+                    $specVersion = ConvertFrom-CEHttpHeaderValue $specVersion
+                }
+                catch {
+                    # Not valid UTF-8 after percent-decoding, so not a supported spec version
+                    $specVersion = $null
+                }
+            }
+
+            if ($null -ne $specVersion -and $specVersion.StartsWith('1.0')) {
                 # We do support the 1.0 cloud event version
                 $version = [CloudNative.CloudEvents.CloudEventsSpecVersion]::V1_0
             }

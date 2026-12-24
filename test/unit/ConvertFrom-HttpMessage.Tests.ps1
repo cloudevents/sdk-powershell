@@ -400,6 +400,28 @@ Describe "ConvertFrom-HttpMessage Function Tests" {
          $actual.Id | Should -Be 'quoted-specversion-id'
       }
 
+      It 'Returns null for a spec version header that is not valid UTF-8' -TestCases @(
+         @{ SpecVersion = '%FF' }
+         @{ SpecVersion = '1.0%FF' }
+      ) {
+         # Arrange
+         $headers = @{
+            'Content-Type' = 'text/plain'
+            'ce-specversion' = $SpecVersion
+            'ce-type' = 'test'
+            'ce-source' = 'urn:test'
+            'ce-id' = 'invalid-specversion-id'
+         }
+
+         # Act
+         $actual = ConvertFrom-HttpMessage `
+                     -Headers $headers `
+                     -Body ([Text.Encoding]::UTF8.GetBytes('payload'))
+
+         # Assert
+         $actual | Should -Be $null
+      }
+
       It 'Throws on percent-encoded bytes that are not valid UTF-8' {
          # Arrange
          $headers = @{
